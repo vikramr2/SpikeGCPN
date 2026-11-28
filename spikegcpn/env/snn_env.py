@@ -25,7 +25,8 @@ store h_t and e_t per step (`prefix_graph`).
 Action dict (unused fields are -1)
 ----------------------------------
 a_stop   : 0/1
-a_kind   : 0 = NEW, 1 = CONNECT
+a_kind   : 0 = NEW, 1 = CONNECT, 2 = MOTIF (a_first = existing hidden u, a_second = output,
+           a_node = preset of the new latent neuron, a_edge = signed feedback weight)
 a_cell   : NEW — receptive-field centre, gy·G + gx
 a_radius : NEW — index into spec.rf_radii (radius -1 = no receptive field, a latent neuron)
 a_pol    : NEW — 0 = OFF only, 1 = ON only, 2 = both polarities
@@ -57,7 +58,8 @@ from torch_geometric.data import Data
 from spikegcpn.data.nmnist import NUM_CLASSES, num_source_nodes, source_positions
 from spikegcpn.env.validity import connect_first_mask, second_mask
 
-NEW, CONNECT = 0, 1
+NEW, CONNECT, MOTIF = 0, 1, 2
+MOTIF_EDGES = 3
 
 SOURCE: int = 0
 SINK: int = 1
@@ -87,6 +89,11 @@ class GraphSpec:
     min_edges: int = 0               # stop is masked until this many edges exist (= max_edges: fixed size)
     allow_cycles: bool = False       # recurrent connections between hidden neurons (reservoirs)
     hidden_to_hidden: bool = True    # False: CONNECT may only target sinks (feedforward ablation)
+    # MOTIF action (needs allow_cycles and hidden_to_hidden): one step creates a latent
+    # neuron L with u → L (+|w|), L → u (w: excitatory = persistence, inhibitory =
+    # adaptation / change detection) and L → output (+|w|), so a recurrent loop that
+    # reaches the readout costs one decision instead of several CONNECTs.
+    motifs: bool = False
     # Receptive-field radii in patch cells (Chebyshev). -1 = no receptive field: the
     # neuron is latent and only receives input through CONNECT synapses.
     rf_radii: list[int] = field(default_factory=lambda: [0, 1, 2])
@@ -214,6 +221,7 @@ class Masks:
     connect_allowed: bool
     remaining: int               # edge budget left
     first: torch.Tensor          # bool [n]: legal CONNECT tails
+    motif_allowed: bool = False  # MOTIF tails are all existing hidden neurons, heads all sinks
 
 
 def masks(graph: Data, spec: GraphSpec, num_hidden: int) -> Masks:
@@ -223,7 +231,9 @@ def masks(graph: Data, spec: GraphSpec, num_hidden: int) -> Masks:
     first = connect_first_mask(graph.edge_index, spec.num_source, spec.num_sink, num_hidden, spec.allow_cycles,
                                spec.hidden_to_hidden)
     conn_ok = remaining >= 1 and bool(first.any())
-    cont = new_ok or conn_ok
+    motif_ok = (spec.motifs and spec.allow_cycles and spec.hidden_to_hidden and 1 <= num_hidden < spec.max_hidden
+                and remaining >= MOTIF_EDGES)
+    cont = new_ok or conn_ok or motif_ok
     return Masks(
         stop_allowed=(not cont) or E >= spec.min_edges,
         continue_allowed=cont,
@@ -231,6 +241,7 @@ def masks(graph: Data, spec: GraphSpec, num_hidden: int) -> Masks:
         connect_allowed=conn_ok,
         remaining=remaining,
         first=first,
+        motif_allowed=motif_ok,
     )
 
 
@@ -330,6 +341,15 @@ class SNNEnv:
             if not m.connect_allowed or not bool(m.first[u]) or not bool(self.second_mask(u)[v]):
                 raise ValueError(f"illegal synapse {u}->{v}")
             self._add_edges([u], [v], w)
+        elif action["a_kind"] == MOTIF:
+            u, o = int(action["a_first"]), int(action["a_second"])
+            if not m.motif_allowed or not (spec.hidden_start <= u < self.num_nodes) \
+                    or not (spec.num_source <= o < spec.hidden_start):
+                raise ValueError(f"illegal motif on {u} -> output {o}")
+            v = self._add_hidden_node(*spec.hidden_presets[int(action["a_node"])])
+            self._add_edges([u], [v], abs(w))
+            self._add_edges([v], [u], w)
+            self._add_edges([v], [o], abs(w))
         else:
             raise ValueError(f"unknown a_kind {action['a_kind']}")
         return self._graph, False

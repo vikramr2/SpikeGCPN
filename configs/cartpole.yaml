@@ -9,6 +9,7 @@
 # it supplies that memory. The readout is behaviour-cloned from a full-state expert;
 # the reward is the closed-loop return / 500 over fixed-seed episodes.
 #
+# Variants: env.motifs=true adds the MOTIF action (a recurrent loop in one step).
 # Ablations as in configs/latent.yaml: env.allow_cycles=false (dag),
 # env.hidden_to_hidden=false (ff: input neurons → outputs, no memory beyond the
 # neurons' own leak / integration).
@@ -26,6 +27,7 @@ env:
   max_edges: 300
   min_edges: 0           # synapse budget is a cap; stopping early is allowed
   allow_cycles: true     # recurrent reservoir
+  motifs: false          # true: MOTIF action, a latent neuron looped with an existing one + wired to an output
   rf_radii: [-1, 0, 1, 3]   # -1 = latent neuron; else 1, 3 or 7 adjacent bins of x, θ or both
   weight_levels: [0.25, 0.5, 1.0, 2.0]   # fixed magnitudes the policy picks from (± each)
   hidden_presets:
@@ -63,7 +65,7 @@ grpo:
 
 
 rewards:
-  efficiency_coeff: 1.0e-4   # per (neuron + synapse): 100 unused synapses = 0.01 accuracy
+  efficiency_coeff: 0.0      # CartPole rewards differ by ~0.02 between graphs; a size cost swamps that
 
 inner:
   enabled: true
@@ -71,9 +73,16 @@ inner:
   ticks_per_step: 4      # simulator ticks per env step, observation held on the sources
   bc_episodes: 16        # expert rollouts (DART noise) the readout is cloned from
   bc_noise: 0.2
+  bc_holdout_episodes: 4
+  bc_weight: 0.5        # reward = 0.5·return/500 + 0.5·held-out R² of the expert control signal
   eval_episodes: 10      # closed-loop episodes per reward (fixed seeds)
   test_episodes: 100     # held-out episodes for the summary
-  readout_neurons: outputs
+  readout_neurons: outputs   # all: every hidden + output neuron (then a feedforward bank of θ cells with mixed
+                             # leaks reaches 500, so CartPole without delay no longer needs recurrence: cp3)
+  obs_delay: 0           # sources see the state from d env steps ago
+  teacher: current       # current: clone the expert on the true state (infeasible from delayed obs) |
+                         # delayed: clone the expert on the observed d-step-old state (d=2: input readouts over
+                         # 1/2/4/8 lagged observations score 20/126/166/236, so longer memory pays)
   l2: 1.0e-3
   max_iter: 200
 

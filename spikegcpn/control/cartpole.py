@@ -39,10 +39,17 @@ def step(state: np.ndarray, action: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     return nxt, done
 
 
+EXPERT_GAINS = np.array([0.1, 0.5, 10.0, 1.5])
+
+
+def expert_value(state: np.ndarray) -> np.ndarray:
+    """The full-state controller's pre-threshold signal (it needs the hidden velocities)."""
+    return state @ EXPERT_GAINS
+
+
 def expert(state: np.ndarray) -> np.ndarray:
-    """Full-state linear controller (sees the velocities): push toward where the pole is falling."""
-    x, x_dot, th, th_dot = (state[..., i] for i in range(4))
-    return (0.1 * x + 0.5 * x_dot + 10.0 * th + 1.5 * th_dot > 0).astype(np.int64)
+    """Full-state linear controller: push toward where the pole is falling."""
+    return (expert_value(state) > 0).astype(np.int64)
 
 
 def population_centres(bins: int) -> np.ndarray:

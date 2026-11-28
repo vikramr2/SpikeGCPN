@@ -12,6 +12,10 @@ disjoint union), every decision stage is evaluated for all rows at once:
             a_pol    ~ m_pol([z_cell ‖ c ‖ onehot(r)])  polarities that fit the budget
             a_node   ~ m_node([z_cell ‖ c])             hidden preset
             a_edge   ~ m_wnew([z_cell ‖ c])             shared weight bin of the field
+  MOTIF:    a_first  ~ m_mtail([z_u ‖ c])               loop partner u (any hidden neuron)
+            a_second ~ m_mout([z_u ‖ z_o ‖ c])          output o (any sink)
+            a_node, a_edge                              new latent neuron's preset; feedback weight
+            (only with spec.motifs; creates u → L → u and L → o in one step)
   CONNECT:  a_first  ~ m_first([z_i ‖ c])               legal hidden tails
             a_second ~ m_second([z_first ‖ z_j ‖ c])    legal heads
             a_edge   ~ m_wconn([z_first ‖ z_second ‖ c])
@@ -33,7 +37,7 @@ from torch import Tensor
 from torch.distributions import Categorical
 from torch_geometric.data import Data
 
-from spikegcpn.env.snn_env import CONNECT, NEW, SOURCE, STOP_ACTION, TYPE, GraphSpec, Masks
+from spikegcpn.env.snn_env import CONNECT, MOTIF, NEW, SOURCE, STOP_ACTION, TYPE, GraphSpec, Masks
 
 
 def _mlp(in_dim: int, hidden: int, out_dim: int) -> nn.Sequential:
@@ -68,7 +72,7 @@ class PolicyHead(nn.Module):
         self.spec = spec
         d, c, R, L2 = embed_dim, 2 * embed_dim + 2, len(spec.rf_radii), spec.num_edge_actions
         self.m_stop = _mlp(c, mlp_hidden, 2)
-        self.m_kind = _mlp(c, mlp_hidden, 2)
+        self.m_kind = _mlp(c, mlp_hidden, 3 if spec.motifs else 2)
         self.m_cell = _mlp(d + c, mlp_hidden, 1)
         self.m_radius = _mlp(d + c, mlp_hidden, R)
         self.m_pol = _mlp(d + c + R, mlp_hidden, spec.num_pol_choices)
@@ -77,6 +81,11 @@ class PolicyHead(nn.Module):
         self.m_first = _mlp(d + c, mlp_hidden, 1)
         self.m_second = _mlp(2 * d + c, mlp_hidden, 1)
         self.m_wconn = _mlp(2 * d + c, mlp_hidden, L2)
+        if spec.motifs:                                # MOTIF: loop partner, output, preset, feedback weight
+            self.m_mtail = _mlp(d + c, mlp_hidden, 1)
+            self.m_mout = _mlp(2 * d + c, mlp_hidden, 1)
+            self.m_mnode = _mlp(d + c, mlp_hidden, spec.num_presets)
+            self.m_medge = _mlp(2 * d + c, mlp_hidden, L2)
 
         # Start with a small P(stop) where stopping is allowed, so early episodes
         # are not cut short at P(stop) = 0.5.
@@ -124,7 +133,8 @@ class PolicyHead(nn.Module):
 
         logp = torch.zeros(B)
         ent = torch.zeros(B)
-        chosen: dict[str, Tensor] = {}
+        # Action fields; branches (NEW / CONNECT / MOTIF) are disjoint per row and merge in.
+        chosen: dict[str, Tensor] = {k: torch.full((B,), -1, dtype=torch.long) for k in STOP_ACTION}
 
         def stored(key: str, active: Tensor) -> Tensor:
             v = torch.tensor([a[key] for a in actions])
@@ -137,7 +147,7 @@ class PolicyHead(nn.Module):
             val = dist.sample() if sample else stored(key, active)
             logp = logp + torch.where(active, dist.log_prob(val), torch.zeros(()))
             ent = ent + torch.where(active, dist.entropy(), torch.zeros(()))
-            chosen[key] = torch.where(active, val, torch.full_like(val, -1))
+            chosen[key] = torch.where(active, val, chosen[key])
             return val
 
         def dummy_ok(mask: Tensor) -> Tensor:
@@ -152,10 +162,12 @@ class PolicyHead(nn.Module):
         stop_mask = torch.tensor([[m.continue_allowed, m.stop_allowed] for m in masks])
         a_stop = pick("a_stop", self.m_stop(c), stop_mask, all_rows)
         is_cont = a_stop == 0
-        kind_mask = torch.tensor([[m.new_allowed, m.connect_allowed] for m in masks])
+        kind_mask = torch.tensor([[m.new_allowed, m.connect_allowed] + ([m.motif_allowed] if spec.motifs else [])
+                                  for m in masks])
         a_kind = pick("a_kind", self.m_kind(c), kind_mask, is_cont)
         is_new = is_cont & (a_kind == NEW)
         is_conn = is_cont & (a_kind == CONNECT)
+        is_motif = is_cont & (a_kind == MOTIF)
 
         # --- NEW: receptive field, preset, weight ---------------------------
         if bool(is_new.any()):
@@ -172,15 +184,10 @@ class PolicyHead(nn.Module):
             r_onehot = F.one_hot(a_rad, len(spec.rf_radii)).float()
             pick("a_pol", self.m_pol(torch.cat([zc, r_onehot], dim=1)), fits[rows, a_rad], is_new)
             pick("a_node", self.m_node(zc), torch.ones(B, spec.num_presets, dtype=torch.bool), is_new)
-            w_new = pick("a_edge", self.m_wnew(zc), torch.ones(B, spec.num_edge_actions, dtype=torch.bool), is_new)
-        else:
-            for k in ("a_cell", "a_radius", "a_pol", "a_node"):
-                chosen[k] = torch.full((B,), -1)
-            w_new = torch.full((B,), -1)
+            pick("a_edge", self.m_wnew(zc), torch.ones(B, spec.num_edge_actions, dtype=torch.bool), is_new)
 
         # --- CONNECT: tail, head, weight -------------------------------------
         used_second: list[Tensor | None] = [None] * B
-        w_conn = torch.full((B,), -1)
         if bool(is_conn.any()):
             # Sources are never legal tails or heads: score only sinks + hidden neurons.
             n_max = int(sizes.max())
@@ -211,12 +218,41 @@ class PolicyHead(nn.Module):
                     smask[i, : sm.numel()] = sm
             a_second = pick("a_second", second_logits, smask, is_conn)
             z_second = H[ptr[:-1] + a_second]
-            w_conn = pick("a_edge", self.m_wconn(torch.cat([z_first, z_second, c], dim=1)),
-                          torch.ones(B, spec.num_edge_actions, dtype=torch.bool), is_conn)
-        else:
-            chosen["a_first"] = chosen["a_second"] = torch.full((B,), -1)
+            pick("a_edge", self.m_wconn(torch.cat([z_first, z_second, c], dim=1)),
+                 torch.ones(B, spec.num_edge_actions, dtype=torch.bool), is_conn)
 
-        chosen["a_edge"] = torch.where(is_new, w_new, torch.where(is_conn, w_conn, torch.full((B,), -1)))
+        # --- MOTIF: loop partner (any hidden), output (any sink), preset, feedback weight ---
+        if spec.motifs and bool(is_motif.any()):
+            n_max = int(sizes.max())
+            Hcnt = torch.tensor(hidden_counts)
+            K = spec.num_sink
+            is_hid = (local >= spec.hidden_start) & (local < spec.hidden_start + Hcnt[gid])
+            is_out = (local >= S) & (local < S + K)
+
+            def padded_on(sel: Tensor, per_node: Tensor) -> Tensor:
+                out = torch.full((B, n_max), float("-inf"))
+                out[gid[sel], local[sel]] = per_node
+                return out
+
+            # Logits over all non-source nodes so inactive rows always have a finite option.
+            cand = local >= S
+            ok_cand = torch.zeros(B, n_max, dtype=torch.bool)
+            ok_cand[gid[cand], local[cand]] = True
+            tmask = torch.zeros(B, n_max, dtype=torch.bool)
+            tmask[gid[is_hid], local[is_hid]] = True
+            tail_logits = padded_on(cand, self.m_mtail(torch.cat([H[cand], c[gid[cand]]], 1)).squeeze(-1))
+            u = pick("a_first", tail_logits, tmask | (~is_motif.unsqueeze(1) & ok_cand), is_motif)
+            z_u = H[ptr[:-1] + u.clamp(min=0)]
+            omask = torch.zeros(B, n_max, dtype=torch.bool)
+            omask[gid[is_out], local[is_out]] = True
+            out_logits = padded_on(is_out, self.m_mout(torch.cat([z_u[gid[is_out]], H[is_out], c[gid[is_out]]],
+                                                                 1)).squeeze(-1))
+            o = pick("a_second", out_logits, omask, is_motif)
+            z_o = H[ptr[:-1] + o.clamp(min=0)]
+            zu_c = torch.cat([z_u, c], 1)
+            pick("a_node", self.m_mnode(zu_c), torch.ones(B, spec.num_presets, dtype=torch.bool), is_motif)
+            pick("a_edge", self.m_medge(torch.cat([z_u, z_o, c], 1)),
+                 torch.ones(B, spec.num_edge_actions, dtype=torch.bool), is_motif)
         out = []
         for i in range(B):
             if not bool(is_cont[i]):

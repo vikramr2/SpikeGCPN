@@ -20,7 +20,7 @@ import torch
 from torch import Tensor
 from torch_geometric.data import Data
 
-from spikegcpn.env.snn_env import CONNECT, NEW, STOP_ACTION, GraphSpec, Masks, SNNEnv, prefix_graph
+from spikegcpn.env.snn_env import CONNECT, MOTIF, NEW, STOP_ACTION, GraphSpec, Masks, SNNEnv, prefix_graph
 from spikegcpn.model.encoder import GraphEncoder
 from spikegcpn.model.policy import PolicyHead, collate
 
@@ -143,7 +143,7 @@ def random_action(env: SNNEnv, rng, p_stop: float = 0.0) -> dict:
     m = env.masks()
     if not m.continue_allowed or (m.stop_allowed and rng.random() < p_stop):
         return dict(STOP_ACTION)
-    kinds = [k for k, ok in ((NEW, m.new_allowed), (CONNECT, m.connect_allowed)) if ok]
+    kinds = [k for k, ok in ((NEW, m.new_allowed), (CONNECT, m.connect_allowed), (MOTIF, m.motif_allowed)) if ok]
     a = dict(STOP_ACTION, a_stop=0, a_kind=rng.choice(kinds), a_edge=rng.randrange(spec.num_edge_actions))
     if a["a_kind"] == NEW:
         table = spec.rf_edge_table()
@@ -151,6 +151,10 @@ def random_action(env: SNNEnv, rng, p_stop: float = 0.0) -> dict:
         fits = table[a["a_cell"]] <= m.remaining
         a["a_radius"] = rng.choice([r for r in range(len(spec.rf_radii)) if bool(fits[r].any())])
         a["a_pol"] = rng.choice([p for p in range(spec.num_pol_choices) if bool(fits[a["a_radius"], p])])
+        a["a_node"] = rng.randrange(spec.num_presets)
+    elif a["a_kind"] == MOTIF:
+        a["a_first"] = spec.hidden_start + rng.randrange(env.num_hidden)
+        a["a_second"] = spec.num_source + rng.randrange(spec.num_sink)
         a["a_node"] = rng.randrange(spec.num_presets)
     else:
         a["a_first"] = rng.choice(m.first.nonzero(as_tuple=True)[0].tolist())

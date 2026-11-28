@@ -47,7 +47,7 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import FancyArrowPatch, Rectangle  # noqa: E402
 
 from spikegcpn.data.datasets import load_splits  # noqa: E402
-from spikegcpn.env.snn_env import CONNECT, NEW, GraphSpec, SNNEnv  # noqa: E402
+from spikegcpn.env.snn_env import CONNECT, MOTIF, NEW, GraphSpec, SNNEnv  # noqa: E402
 from spikegcpn.simulator.torch_lif import LIFBatch  # noqa: E402
 from spikegcpn.train.inner import stack_samples  # noqa: E402
 
@@ -57,6 +57,11 @@ MARKERS = ["o", "s", "^", "D", "v", "P", "X"]
 DIGIT = plt.get_cmap("tab10")
 NUM_CLASSES = 10             # set from the run's dataset in main()
 CANVAS = 9                   # drawing extent: the 9×9 grid, or a line of channels scaled to 9 wide
+
+
+def is_latent(spec: GraphSpec, a: dict) -> bool:
+    """No receptive field: a MOTIF neuron, or NEW with radius -1."""
+    return bool(a.get("motif")) or spec.rf_radii[a["a_radius"]] < 0
 
 
 def canvas_size(spec: GraphSpec) -> int:
@@ -82,6 +87,13 @@ def replay(actions: np.ndarray, keys: list[str], spec: GraphSpec):
             neurons.append(a)
         elif a["a_stop"] == 0 and a["a_kind"] == CONNECT:
             conns.append(a)
+        elif a["a_stop"] == 0 and a["a_kind"] == MOTIF:          # latent L: u → L → u, L → output
+            L_ = spec.hidden_start + len(neurons)
+            neurons.append({**a, "motif": True})
+            w_abs = a["a_edge"] % len(spec.weight_levels)
+            conns += [{"a_first": a["a_first"], "a_second": L_, "a_edge": w_abs},
+                      {"a_first": L_, "a_second": a["a_first"], "a_edge": a["a_edge"]},
+                      {"a_first": L_, "a_second": a["a_second"], "a_edge": w_abs}]
         g, done = env.step(a)
         if done:
             break
@@ -117,7 +129,7 @@ def place(spec: GraphSpec, neurons) -> tuple[dict, dict, float]:
     Gc = canvas_size(spec)
     pos, boxes, per_cell, latent, fields = {}, {}, {}, [], []
     for j, a in enumerate(neurons):
-        if spec.rf_radii[a["a_radius"]] < 0:
+        if is_latent(spec, a):
             latent.append(j)
         elif spec.grid:
             per_cell.setdefault(a["a_cell"], []).append(j)
@@ -176,7 +188,7 @@ def draw(ax, spec: GraphSpec, neurons, conns, resp: np.ndarray, background: np.n
               aspect="auto")
     pos, boxes, sink_x = place(spec, neurons)
     sink_y = np.linspace(-0.3, G - 0.7, K)
-    if any(spec.rf_radii[a["a_radius"]] < 0 for a in neurons):
+    if any(is_latent(spec, a) for a in neurons):
         ax.text(G + 0.4, G - 0.05, "latent", fontsize=7, ha="left", color="0.3")
 
     for j, a in enumerate(neurons):
@@ -239,10 +251,18 @@ def main() -> None:
     cfg = yaml.safe_load(open(runs[0] / "config.yaml"))
     spec = GraphSpec.from_config(cfg["env"])
     i = cfg["inner"]
-    _, va, _, NUM_CLASSES = load_splits(cfg)
+    control = i.get("mode") == "control"
+    if control:          # no classes: drive the graphs with the expert rollouts; colours are uninformative
+        from spikegcpn.control.evaluator import ControlConfig, ControlEvaluator
+        ce = ControlEvaluator(spec.num_source, spec.num_sink, ControlConfig(**{
+            k: v for k, v in i.items() if k in ControlConfig.__dataclass_fields__}))
+        Xva, NUM_CLASSES, extra = ce.bc_inputs, 1, 0
+        yva = torch.zeros(len(Xva), dtype=torch.long)
+    else:
+        _, va, _, NUM_CLASSES = load_splits(cfg)
+        Xva, yva = stack_samples(va)
+        extra = int(i.get("extra_ticks", 10))
     DIGIT = plt.get_cmap("tab10" if NUM_CLASSES <= 10 else "tab20")
-    Xva, yva = stack_samples(va)
-    extra = int(i.get("extra_ticks", 10))
     G2 = spec.num_cells
     ev = Xva.float().sum(1)                                   # [N, S] events per source
     cell_ev = ev.view(len(ev), spec.num_polarities, G2).sum(1)  # summed over polarities
@@ -308,6 +328,10 @@ def main() -> None:
                                                                  writer=PillowWriter(fps=2), dpi=90)
         plt.close(fig)
 
+        if control:
+            print("drew", run.name, flush=True)
+            continue
+
         # --- digit tuning of the run's best graph ------------------------------------
         # the highest-accuracy graph ever sampled (= the oracle's best_graph.pt)
         bi, bj = max(((a, j) for a, it in enumerate(iters) for j in range(len(it["acc"]))),
@@ -324,7 +348,7 @@ def main() -> None:
         for c, ax in enumerate(axs.ravel()):
             ax.imshow(digit_bg[c], cmap="Greys", origin="upper", extent=(-0.5, G - 0.5, G - 0.5, -0.5), aspect="auto")
             for j, a in enumerate(neurons):
-                if spec.rf_radii[a["a_radius"]] < 0:
+                if is_latent(spec, a):
                     continue
                 sc = ax.scatter(*pos[j], s=55, marker=MARKERS[a["a_node"] % len(MARKERS)], c=[z[K + j, c]],
                                 cmap="coolwarm", vmin=-2.5, vmax=2.5, edgecolor="k", lw=0.4)

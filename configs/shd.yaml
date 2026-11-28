@@ -25,6 +25,7 @@ env:
   max_edges: 300
   min_edges: 0           # synapse budget is a cap; stopping early is allowed
   allow_cycles: true     # recurrent reservoir
+  motifs: false          # true: MOTIF action, a latent neuron looped with an existing one + wired to an output
   rf_radii: [-1, 0, 2, 5]   # -1 = latent neuron (no field); else windows of 1, 5 or 11 adjacent channels
   weight_levels: [0.25, 0.5, 1.0, 2.0]   # fixed magnitudes the policy picks from (± each)
   hidden_presets:

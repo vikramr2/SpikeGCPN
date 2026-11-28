@@ -36,7 +36,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from spikegcpn.data.datasets import load_splits  # noqa: E402
-from spikegcpn.env.snn_env import CONNECT, NEW, GraphSpec  # noqa: E402
+from spikegcpn.env.snn_env import CONNECT, MOTIF, NEW, GraphSpec  # noqa: E402
 from spikegcpn.env.validity import is_dag  # noqa: E402
 from spikegcpn.train.inner import stack_samples  # noqa: E402
 from spikegcpn.train.readout import ReadoutConfig, fit_readout, window_counts  # noqa: E402
@@ -64,16 +64,28 @@ def graph_stats(acts: np.ndarray, keys: list[str], spec: GraphSpec) -> dict:
         covered[cells] = True
         cell_use[cells] += 1.0 / len(cells)
 
+    # Hidden neurons are numbered in creation order over NEW and MOTIF steps.
+    created = steps[(steps[:, k["a_kind"]] == NEW) | (steps[:, k["a_kind"]] == MOTIF)]
+    latent, edges = set(), []                       # edges: (tail, head) of hidden-tail synapses
+    for j, row in enumerate(created):
+        v = h0 + j
+        if row[k["a_kind"]] == MOTIF:
+            u, o = int(row[k["a_first"]]), int(row[k["a_second"]])
+            latent.add(v)
+            edges += [(u, v), (v, u), (v, o)]
+        elif spec.rf_radii[int(row[k["a_radius"]])] < 0:
+            latent.add(v)
+    edges += [(int(a), int(b)) for a, b in conn[:, [k["a_first"], k["a_second"]]]]
+    tails = {a for a, _ in edges}
+    heads_all = {b for _, b in edges}
     heads = conn[:, k["a_second"]]
-    tails = conn[:, k["a_first"]]
-    hh = conn[heads >= h0]
-    latent = {h0 + j for j, r in enumerate(new[:, k["a_radius"]]) if spec.rf_radii[int(r)] < 0}
-    active_latent = len(latent & set(heads.tolist()) & set(tails.tolist()))
-    n_hidden = len(new)
+    hh = [(a, b) for a, b in edges if b >= h0]
+    active_latent = len(latent & tails & heads_all)
+    n_hidden = len(created)
     recurrent = False
-    if len(hh):
-        ei = torch.tensor(hh[:, [k["a_first"], k["a_second"]]].T.astype(np.int64)) - h0
-        recurrent = not is_dag(ei, n_hidden)
+    if hh:
+        recurrent = not is_dag(torch.tensor(hh, dtype=torch.long).T - h0, n_hidden)
+    motifs = int((steps[:, k["a_kind"]] == MOTIF).sum())
 
     return {
         "hidden": n_hidden,
@@ -92,7 +104,8 @@ def graph_stats(acts: np.ndarray, keys: list[str], spec: GraphSpec) -> dict:
         "cell_use": cell_use,
         "latent": len(latent),
         "latent_wired": active_latent,              # latent neurons with both an in- and an out-synapse
-        "outputs_driven": len(set(heads[(heads >= S) & (heads < S + K)].tolist())),
+        "outputs_driven": len({b for _, b in edges if S <= b < S + K}),
+        "motifs": motifs,
         "conn_hh": len(hh),
         "rf_set": {(int(c), int(r), int(p)) for c, r, p in new[:, [k["a_cell"], k["a_radius"], k["a_pol"]]]
                    if spec.rf_radii[int(r)] >= 0},
@@ -175,6 +188,7 @@ def main() -> None:
                 "latent_wired": float(np.mean([s["latent_wired"] for s in gs])),
                 "outputs_driven": float(np.mean([s["outputs_driven"] for s in gs])),
                 "conn_hh": float(np.mean([s["conn_hh"] for s in gs])),
+                "motifs": float(np.mean([s["motifs"] for s in gs])),
                 "similarity": float(np.mean(sims)),
                 "cell_use": np.mean([s["cell_use"] for s in gs], axis=0).tolist(),
             })
@@ -235,6 +249,8 @@ def plot_evolution(per_run, spec: GraphSpec, path: Path, name: str = "") -> None
         lines(axs[1], "latent", "latent neurons (no field)", "C4")
         lines(axs[1], "latent_wired", "  of which wired in and out", "C6")
     lines(axs[1], "outputs_driven", "outputs with ≥1 input", "C7")
+    if any(b["motifs"] > 0 for r in per_run for b in r["bins"]):
+        lines(axs[1], "motifs", "MOTIF loops", "C8")
     axs[1].set_title("composition per graph")
     axs[1].legend()
 

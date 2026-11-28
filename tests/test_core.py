@@ -233,3 +233,50 @@ def test_pruned_simulation_matches_naive(seed):
     fast = evaluate_samples(g, samples, spec.num_source, spec.num_sink)
     slow = _naive_accuracy(g, samples, spec.num_source, spec.num_sink, longest_path_length(g.edge_index, g.num_nodes))
     assert fast == pytest.approx(slow)
+
+
+# ---------------------------------------------------------------------------
+# MOTIF action
+# ---------------------------------------------------------------------------
+
+MOTIF_SPEC = dict(num_source=18, num_sink=3, max_hidden=6, max_edges=40, rf_radii=[-1, 0, 1], allow_cycles=True,
+                  motifs=True, weight_levels=[0.5, 1.0])
+
+
+def test_motif_builds_a_loop_into_an_output():
+    from spikegcpn.env.snn_env import MOTIF
+    spec = GraphSpec(**MOTIF_SPEC)
+    env = SNNEnv(spec)
+    env.reset()
+    assert not env.masks().motif_allowed                                 # needs an existing hidden neuron
+    env.step(dict(STOP_ACTION, a_stop=0, a_kind=NEW, a_cell=4, a_radius=1, a_pol=0, a_node=0, a_edge=0))
+    g, _ = env.step(dict(STOP_ACTION, a_stop=0, a_kind=MOTIF, a_first=21, a_second=19, a_node=1, a_edge=3))
+    u, L, o = 21, 22, 19
+    edges = {(int(a), int(b)): float(w) for a, b, w in zip(*g.edge_index, g.edge_attr[:, 0])}
+    assert edges[(u, L)] == 1.0 and edges[(L, u)] == -1.0 and edges[(L, o)] == 1.0
+    assert not is_dag(g.edge_index, g.num_nodes)
+    dag = SNNEnv(GraphSpec(**{**MOTIF_SPEC, "allow_cycles": False}))      # a motif is a cycle: DAG mode masks it
+    dag.reset()
+    dag.step(dict(STOP_ACTION, a_stop=0, a_kind=NEW, a_cell=4, a_radius=1, a_pol=0, a_node=0, a_edge=0))
+    assert not dag.masks().motif_allowed
+
+
+def test_motif_policy_samples_and_rescores_exactly():
+    from spikegcpn.env.snn_env import MOTIF
+    spec = GraphSpec(**MOTIF_SPEC)
+    torch.manual_seed(1)
+    enc, pol = GraphEncoder(spec.num_sink, 16, 2), PolicyHead(spec, 16, 32)
+    trajs = sample_trajectories(spec, enc, pol, 8)
+    assert any(a["a_kind"] == MOTIF for t in trajs for a in t.actions)
+    for tr, (lp, _) in zip(trajs, rescore_batch(trajs, enc, pol)):
+        env = SNNEnv(spec)
+        env.reset()
+        for a in tr.actions:
+            g, done = env.step(a)
+        assert done and _same_graph(g, tr.final)
+        assert torch.allclose(lp, torch.tensor(tr.old_log_probs), atol=1e-4)
+    rng = random.Random(0)
+    env = SNNEnv(spec)
+    for _ in range(5):                                                    # random baseline handles MOTIF
+        from spikegcpn.train.rollout import sample_random_trajectory
+        sample_random_trajectory(env, rng)

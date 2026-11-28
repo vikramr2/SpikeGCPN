@@ -84,3 +84,22 @@ def test_closed_loop_matches_superneuromat():
     g = _graphs(1)[0]
     (ro,) = ev.fit([g])
     assert ev.verify_superneuromat(g, ro, episodes=2)["superneuromat_match"]
+
+
+def test_obs_delay_feeds_lagged_states_and_delayed_teacher():
+    d = 2
+    ev = ControlEvaluator(SPEC.num_source, SPEC.num_sink,
+                          ControlConfig(**{**SMALL.__dict__, "obs_delay": d, "teacher": "delayed"}))
+    S, k = ev.bc_states, SMALL.ticks_per_step
+    # sources at env step t carry the code of state t - d (state 0 before that)
+    want = torch.from_numpy(cp.encode(np.concatenate([S[:1]] * d + [S[:-d]]), ev.bins)).permute(1, 0, 2)
+    assert torch.equal(ev.bc_inputs[:, ::k], want)
+    # the delayed teacher acts on the same lagged state
+    lag = np.concatenate([S[:1]] * d + [S[:-d]])
+    assert np.array_equal(ev.bc_labels[ev.bc_alive], cp.expert(lag)[ev.bc_alive])
+    # the closed loop sees lagged states too: its recorded inputs replay through SuperNeuroMAT identically
+    g = _graphs(1)[0]
+    (ro,) = ev.fit([g])
+    assert ev.verify_superneuromat(g, ro, episodes=2)["superneuromat_match"]
+    _, inputs, _ = ev.closed_loop([g], [ro], np.array([3000]), record=True)
+    assert torch.equal(inputs[0, : (d + 1) * k], inputs[0, :1].expand((d + 1) * k, -1))   # first d+1 steps: initial state

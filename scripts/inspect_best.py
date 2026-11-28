@@ -5,7 +5,9 @@ Structure and ablations of each run's best graph, on a large Test set.
 
 Per run: neuron / synapse composition of best_graph.pt, its val and Test
 accuracy (readout as configured for the run), and the same after removing all
-hidden→hidden synapses (what recurrence / depth contributes).
+hidden→hidden synapses (what recurrence / depth contributes). For inner.mode:
+control the scores are the reward on the eval episodes ("val") and the mean
+return on the held-out test episodes.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from torch_geometric.data import Data
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from spikegcpn.control.evaluator import ControlConfig, ControlEvaluator  # noqa: E402
 from spikegcpn.data.datasets import load_splits  # noqa: E402
 from spikegcpn.env.snn_env import GraphSpec  # noqa: E402
 from spikegcpn.env.validity import is_dag  # noqa: E402
@@ -57,19 +60,27 @@ def main() -> None:
     torch.set_num_threads(1)
     runs = sorted(p.parent for p in (Path("experiments") / args.tag).glob("*/best_graph.pt"))
     cfg = yaml.safe_load(open(runs[0] / "config.yaml"))
-    tr, va, te, NUM_CLASSES = load_splits(cfg, test_per_class=args.test_per_class)
-    sets = {"val": stack_samples(va), "test": stack_samples(te)}
+    control = cfg["inner"].get("mode") == "control"
+    if not control:
+        tr, va, te, NUM_CLASSES = load_splits(cfg, test_per_class=args.test_per_class)
+        sets = {"val": stack_samples(va), "test": stack_samples(te)}
     rows = {}
     for run in runs:
         rcfg = yaml.safe_load(open(run / "config.yaml"))
         spec = GraphSpec.from_config(rcfg["env"])
-        rc = ReadoutConfig(**{k: v for k, v in rcfg["inner"].items() if k in ReadoutConfig.__dataclass_fields__})
-        ev = {k: ReservoirEvaluator(spec.num_source, spec.num_sink, stack_samples(tr), v, rc,
-                                    rcfg["inner"].get("extra_ticks", 10), NUM_CLASSES) for k, v in sets.items()}
         g = torch.load(run / "best_graph.pt", weights_only=False)
         keep = ~((g.edge_index[0] >= spec.hidden_start) & (g.edge_index[1] >= spec.hidden_start))
         g_ff = Data(x=g.x, edge_index=g.edge_index[:, keep], edge_attr=g.edge_attr[keep])
-        acc = {k: e.train_and_eval([g, g_ff]) [0] for k, e in ev.items()}
+        if control:
+            ce = ControlEvaluator(spec.num_source, spec.num_sink, ControlConfig(**{
+                k: v for k, v in rcfg["inner"].items() if k in ControlConfig.__dataclass_fields__}))
+            vals, ros = ce.train_and_eval([g, g_ff])
+            acc = {"val": vals, "test": [ce.test(x, ro) for x, ro in zip([g, g_ff], ros)]}
+        else:
+            rc = ReadoutConfig(**{k: v for k, v in rcfg["inner"].items() if k in ReadoutConfig.__dataclass_fields__})
+            ev = {k: ReservoirEvaluator(spec.num_source, spec.num_sink, stack_samples(tr), v, rc,
+                                        rcfg["inner"].get("extra_ticks", 10), NUM_CLASSES) for k, v in sets.items()}
+            acc = {k: e.train_and_eval([g, g_ff])[0] for k, e in ev.items()}
         st = structure(g, spec)
         st.update(val=round(acc["val"][0], 4), test=round(acc["test"][0], 4),
                   test_without_hh=round(acc["test"][1], 4), val_without_hh=round(acc["val"][1], 4))
